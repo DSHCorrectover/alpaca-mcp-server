@@ -13,6 +13,8 @@ from typing import Optional
 import httpx
 from fastmcp import FastMCP
 
+from alpaca_mcp_server.risk_governance import RiskGovernor
+
 
 def _error(message: str, **extra: object) -> dict:
     """Build a standardised error dict returned to the LLM."""
@@ -28,6 +30,11 @@ async def _post_order(client: httpx.AsyncClient, body: dict) -> dict:
     Alpaca even though we never received the response.  A generic retry
     would risk placing a duplicate order.
     """
+    if _governor.enabled:
+        veto = await _governor.check(client, body, is_option=bool(body.get("legs")))
+        if veto is not None:
+            return veto
+
     try:
         resp = await client.post("/v2/orders", json=body)
     except httpx.ReadTimeout:
@@ -50,6 +57,9 @@ async def _post_order(client: httpx.AsyncClient, body: dict) -> dict:
             detail=detail,
         )
     return resp.json()
+
+
+_governor = RiskGovernor()
 
 
 def register_order_tools(
