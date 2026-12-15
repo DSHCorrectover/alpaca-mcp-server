@@ -23,8 +23,8 @@ Honest trust-boundary statement (see #60 discussion): these checks run in
 the same process as the agent's tools. They raise the cost of an unwanted
 order but are not a security boundary against the host itself. Cross-account
 and cross-day controls belong at a proxy/gateway layer. Concurrency is
-serialized with a lock; unknown-value orders pass without consuming quota
-and are logged.
+serialized with a lock; unknown-value orders are VETOED when any cap is
+set (fail-closed: a $200k daily cap cannot be bypassed with market orders).
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ import os
 import re
 from datetime import datetime, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -165,8 +166,13 @@ class RiskGovernor:
     # ------------------------------------------------------------------
     # running total (seeded from today's FILL activities)
     # ------------------------------------------------------------------
+    _TZ = ZoneInfo("America/New_York")
+
     def _today(self) -> str:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        # Alpaca dates account activities by the US trading day (Eastern
+        # time).  A UTC boundary reset the running total at 19:00 New York
+        # time, partway through the extended-hours session (review point).
+        return datetime.now(self._TZ).strftime("%Y-%m-%d")
 
     async def _seed_from_activities(self, client: httpx.AsyncClient) -> bool:
         """Seed today's running total from today's FILL activities.
@@ -196,8 +202,19 @@ class RiskGovernor:
                     qty = abs(float(act.get("qty") or 0))
                     mult = self.option_multiplier if _is_option_symbol(act.get("symbol")) else 1.0
                     used += price * qty * mult
-                token = (resp.headers or {}).get("x-next-page-token") if hasattr(resp, "headers") else None
-                if not token or not fills:
+                if len(fills) < 100:
+                    token = None
+                else:
+                    # The activities endpoint pages by passing the last
+                    # activity's id as ``page_token``; some deployments also
+                    # expose an x-next-page-token header — prefer it, fall
+                    # back to the last id so a seed with >100 fills is not
+                    # silently truncated to the first page (review point).
+                    token = (resp.headers or {}).get("x-next-page-token")
+                    last_id = fills[-1].get("id") if isinstance(fills[-1], dict) else None
+                    if not token and last_id is not None:
+                        token = str(last_id)
+                if not token:
                     break
             self._state_date = self._today()
             self._state_used = used
@@ -231,12 +248,19 @@ class RiskGovernor:
 
         async with self._lock:
             value = self._worst_fill_value(body)
-            estimated = value is None
-            if estimated:
-                logger.warning(
-                    "risk-governance: order value unknown (no price bound); "
-                    "cap checks skipped for this order"
-                )
+            if value is None:
+                # Fail-closed: an order whose value cannot be bounded (e.g. a
+                # plain market order) could exceed both caps without
+                # consuming any quota.  Refuse it rather than wave it through
+                # (review point: "$200k daily cap bypassed with market
+                # orders").
+                return _error(
+                    "VETOED: pre-trade policy — order value cannot be bounded "
+                    "(market order without limit/stop/notional); use a limit "
+                    "order or set notional so the caps can be applied",
+                    vetoed=True,
+                    reason_code="UNKNOWN_ORDER_VALUE",
+                ), None
 
             # per-order cap
             if self.max_order_notional is not None and value is not None:

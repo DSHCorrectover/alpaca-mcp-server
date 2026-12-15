@@ -22,14 +22,18 @@ class FakeResponse:
 
 
 class FakeClient:
-    def __init__(self, fills=None, reject=False):
+    def __init__(self, fills=None, reject=False, pages=None):
         self.fills = fills or []
+        self.pages = pages  # optional sequence of fill-lists served in order
         self.posted = []
         self.reject = reject
         self.get_calls = []
 
     async def get(self, path, params=None):
         self.get_calls.append(params)
+        if self.pages is not None:
+            idx = len(self.get_calls) - 1
+            return FakeResponse(self.pages[idx] if idx < len(self.pages) else [])
         return FakeResponse(self.fills)
 
     async def post(self, path, json=None):
@@ -161,10 +165,60 @@ async def test_seed_failure_not_marked_success(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_market_order_unknown_value_no_quota(gov):
+async def test_market_order_unknown_value_vetoed(gov):
+    """Unknown-value orders are refused when any cap is set (review point:
+    a market order must not bypass the $200k daily cap without using quota)."""
     body = {"symbol": "AAPL", "side": "buy", "qty": "100", "type": "market"}
     veto, reserved = await gov.check(FakeClient(), body)
-    assert veto is None and reserved is None  # unknown: no quota consumed
+    assert veto is not None and veto["error"]["reason_code"] == "UNKNOWN_ORDER_VALUE"
+    assert reserved is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_value_passes_when_no_caps(monkeypatch):
+    """Governor stays inert without caps — no behavior change by default."""
+    monkeypatch.delenv("ALPACA_MAX_ORDER_NOTIONAL", raising=False)
+    monkeypatch.delenv("ALPACA_MAX_DAILY_TURNOVER", raising=False)
+    g = RiskGovernor()
+    assert g.enabled is False
+    body = {"symbol": "AAPL", "side": "buy", "qty": "100", "type": "market"}
+    veto, reserved = await g.check(FakeClient(), body)
+    assert veto is None and reserved is None
+
+
+def test_today_uses_ny_trading_day(monkeypatch):
+    """Day boundary is the Eastern trading day, not UTC (review point: a UTC
+    boundary reset the running total at 19:00 New York, mid-extended-hours)."""
+    import alpaca_mcp_server.risk_governance as rg
+    from datetime import datetime as real_dt
+    from zoneinfo import ZoneInfo
+
+    fixed = real_dt(2026, 12, 15, 23, 30, tzinfo=ZoneInfo("America/New_York"))
+
+    class FakeDT(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz is not None else fixed
+
+    monkeypatch.setattr(rg, "datetime", FakeDT)
+    assert RiskGovernor()._today() == "2026-12-15"  # UTC date would be 12-16
+
+
+@pytest.mark.asyncio
+async def test_seed_paginates_past_first_page(monkeypatch):
+    """Activities paging uses the last activity's id as page_token (review
+    point: no x-next-page-token header on this endpoint — >100 fills must
+    not be truncated to the first page)."""
+    monkeypatch.setenv("ALPACA_MAX_DAILY_TURNOVER", "200000")
+    g = RiskGovernor()
+    page1 = [{"id": str(i), "price": "1", "qty": "1", "symbol": "AAPL"} for i in range(100)]
+    page2 = [{"id": str(100 + i), "price": "2", "qty": "1", "symbol": "AAPL"} for i in range(50)]
+    client = FakeClient(pages=[page1, page2])
+    ok = await g._seed_from_activities(client)
+    assert ok is True
+    assert g._state_used == pytest.approx(200.0)  # 100*1 + 50*2 — both pages counted
+    # second call carried the last id of page 1 as page_token
+    assert client.get_calls[1].get("page_token") == "99"
 
 
 @pytest.mark.asyncio
